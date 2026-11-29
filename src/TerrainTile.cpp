@@ -267,6 +267,30 @@ Terrain::setIsLand() {
   mMaskLength = 1;
 }
 
+void
+Terrain::setWaterMask(const unsigned char *mask) {
+  if (mask == NULL) {
+    throw CTBException("Water mask is null");
+  }
+
+  bool allLand = true;
+  bool allWater = true;
+  for (unsigned int i = 0; i < MASK_CELL_SIZE; ++i) {
+    mMask[i] = mask[i] ? 255 : 0;
+    allLand = allLand && !mMask[i];
+    allWater = allWater && mMask[i];
+  }
+
+  if (allLand) {
+    setIsLand();
+  } else if (allWater) {
+    mMask[0] = 1;
+    mMaskLength = 1;
+  } else {
+    mMaskLength = MASK_CELL_SIZE;
+  }
+}
+
 bool
 Terrain::isLand() const {
   return mMaskLength == 1 && ! (bool) mMask[0];

@@ -78,6 +78,12 @@ Options:
   -f --output-format <format>         specify the output format for the tiles. This is either `Terrain` (the default), `Mesh` (Chunked LOD mesh), or any format listed by `gdalinfo --formats`
   -S --output-storage <storage>       specify the output storage backend. This is either `directory` (the default) or `compact`
   -p --profile <profile>              specify the TMS profile for the tiles. This is either `geodetic` (the default) or `mercator`
+  -W --water-mask-dataset <path>      optional raster water-mask dataset path
+  -B --water-mask-band <band>         raster water-mask band index (default: 1, requires --water-mask-dataset)
+  -Y --water-mask-vector <path>       optional vector water-mask dataset path (mutually exclusive with --water-mask-dataset)
+  -F --water-mask-field <field>       optional vector field used to filter features when rasterizing (requires --water-mask-vector)
+  -U --water-mask-burn-value <value>  burn value used while rasterizing vector masks (0-255, default: 255, requires --water-mask-vector)
+  -H --strict-height-validation       reject non-finite and out-of-range elevation values instead of encoding them
   -c --thread-count <count>           specify the number of threads to use for tile generation. On multicore machines this defaults to the number of CPUs
   -t --tile-size <size>               specify the size of the tiles in pixels. This defaults to 65 for terrain tiles and 256 for other GDAL formats
   -s --start-zoom <zoom>              specify the zoom level to start at. This should be greater than the end zoom level

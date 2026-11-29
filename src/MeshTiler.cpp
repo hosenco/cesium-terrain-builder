@@ -24,6 +24,7 @@
 #include "MeshTiler.hpp"
 #include "HeightFieldChunker.hpp"
 #include "GDALDatasetReader.hpp"
+#include <cmath>
 
 using namespace ctb;
 
@@ -114,6 +115,13 @@ public:
 void 
 ctb::MeshTiler::prepareSettingsOfTile(MeshTile *terrainTile, GDALDataset *dataset, const TileCoordinate &coord, float *rasterHeights, ctb::i_tile tileSizeX, ctb::i_tile tileSizeY) const {
   const ctb::i_tile TILE_SIZE = tileSizeX;
+  if (options.strictHeightValidation) {
+    for (ctb::i_tile i = 0; i < tileSizeX * tileSizeY; ++i) {
+      if (!std::isfinite(rasterHeights[i])) {
+        throw CTBException("Strict height validation failed: non-finite elevation");
+      }
+    }
+  }
 
   // Number of tiles in the horizontal direction at tile level zero.
   double resolutionAtLevelZero = mGrid.resolution(0);

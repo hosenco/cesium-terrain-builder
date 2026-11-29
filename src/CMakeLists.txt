@@ -23,6 +23,7 @@ add_library(ctb SHARED
   GDALTile.cpp
   GDALTiler.cpp
   GDALDatasetReader.cpp
+  WaterMaskReader.cpp
   CTBFileTileSerializer.cpp
   CTBFileOutputStream.cpp
   CTBZOutputStream.cpp
@@ -46,6 +47,7 @@ set(HEADERS
   GDALTile.hpp
   GDALTiler.hpp
   GDALDatasetReader.hpp
+  WaterMaskReader.hpp
   CTBFileTileSerializer.hpp
   CTBFileOutputStream.hpp
   CTBOutputStream.hpp

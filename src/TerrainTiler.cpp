@@ -22,6 +22,7 @@
 #include "CTBException.hpp"
 #include "TerrainTiler.hpp"
 #include "GDALDatasetReader.hpp"
+#include <cmath>
 
 using namespace ctb;
 
@@ -35,6 +36,17 @@ ctb::TerrainTiler::prepareSettingsOfTile(TerrainTile *terrainTile, const TileCoo
   // TODO: try doing this using a VRT derived band:
   // (http://www.gdal.org/gdal_vrttut.html)
   for (unsigned short int i = 0; i < TILE_CELL_SIZE; i++) {
+    if (options.strictHeightValidation) {
+      if (!std::isfinite(rasterHeights[i])) {
+        throw CTBException("Strict height validation failed: non-finite elevation");
+      }
+      if (rasterHeights[i] < -1000.0f) {
+        throw CTBException("Strict height validation failed: elevation below -1000 m");
+      }
+      if (rasterHeights[i] > 12107.0f) {
+        throw CTBException("Strict height validation failed: elevation above 12107 m");
+      }
+    }
     terrainTile->mHeights[i] = (i_terrain_height) ((rasterHeights[i] + 1000) * 5);
   }
 

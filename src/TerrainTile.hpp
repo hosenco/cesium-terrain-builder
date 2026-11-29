@@ -126,6 +126,10 @@ public:
   void
   setIsLand();
 
+  /// Set a 256x256 water mask. Non-zero bytes denote water.
+  void
+  setWaterMask(const unsigned char *mask);
+
   /// Is this tile all land?
   bool
   isLand() const;

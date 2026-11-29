@@ -40,10 +40,12 @@
 #include <thread>
 #include <mutex>
 #include <future>
+#include <cmath>
 
 #include "cpl_multiproc.h"      // for CPLGetNumCPUs
 #include "cpl_vsi.h"            // for virtual filesystem
 #include "gdal_priv.h"
+#include "ogrsf_frmts.h"
 #include "commander.hpp"        // for cli parsing
 #include "concat.hpp"
 
@@ -52,6 +54,7 @@
 #include "TerrainIterator.hpp"
 #include "MeshIterator.hpp"
 #include "GDALDatasetReader.hpp"
+#include "WaterMaskReader.hpp"
 #include "CTBFileTileSerializer.hpp"
 #include "CTBCompactTileSerializer.hpp"
 
@@ -73,6 +76,15 @@ public:
     outputFormat("Terrain"),
     outputStorage("directory"),
     profile("geodetic"),
+    waterMaskDataset(NULL),
+    waterMaskBand(1),
+    waterMaskBandProvided(false),
+    waterMaskVector(NULL),
+    waterMaskField(NULL),
+    waterMaskFieldProvided(false),
+    waterMaskBurnValue(255),
+    waterMaskBurnValueProvided(false),
+    strictHeightValidation(false),
     threadCount(-1),
     tileSize(0),
     startZoom(-1),
@@ -119,6 +131,42 @@ public:
   static void
   setProfile(command_t *command) {
     static_cast<TerrainBuild *>(Command::self(command))->profile = command->arg;
+  }
+
+  static void
+  setWaterMaskDataset(command_t *command) {
+    static_cast<TerrainBuild *>(Command::self(command))->waterMaskDataset = command->arg;
+  }
+
+  static void
+  setWaterMaskBand(command_t *command) {
+    TerrainBuild *self = static_cast<TerrainBuild *>(Command::self(command));
+    self->waterMaskBand = atoi(command->arg);
+    self->waterMaskBandProvided = true;
+  }
+
+  static void
+  setWaterMaskVector(command_t *command) {
+    static_cast<TerrainBuild *>(Command::self(command))->waterMaskVector = command->arg;
+  }
+
+  static void
+  setWaterMaskField(command_t *command) {
+    TerrainBuild *self = static_cast<TerrainBuild *>(Command::self(command));
+    self->waterMaskField = command->arg;
+    self->waterMaskFieldProvided = true;
+  }
+
+  static void
+  setWaterMaskBurnValue(command_t *command) {
+    TerrainBuild *self = static_cast<TerrainBuild *>(Command::self(command));
+    self->waterMaskBurnValue = atoi(command->arg);
+    self->waterMaskBurnValueProvided = true;
+  }
+
+  static void
+  setStrictHeightValidation(command_t *command) {
+    static_cast<TerrainBuild *>(Command::self(command))->strictHeightValidation = true;
   }
 
   static void
@@ -235,7 +283,17 @@ public:
   const char *outputDir,
     *outputFormat,
     *outputStorage,
-    *profile;
+    *profile,
+    *waterMaskDataset,
+    *waterMaskVector,
+    *waterMaskField;
+
+  int waterMaskBand;
+  bool waterMaskBandProvided;
+  bool waterMaskFieldProvided;
+  int waterMaskBurnValue;
+  bool waterMaskBurnValueProvided;
+  bool strictHeightValidation;
 
   int threadCount,
     tileSize,
@@ -345,6 +403,89 @@ fileExists(const std::string& filename) {
   return VSIStatExL(filename.c_str(), &statbuf, VSI_STAT_EXISTS_FLAG) == 0;
 }
 
+static int
+validateWaterMaskOptions(const TerrainBuild &command) {
+  const bool hasRasterMask =
+    command.waterMaskDataset != NULL && strlen(command.waterMaskDataset) > 0;
+  const bool hasVectorMask =
+    command.waterMaskVector != NULL && strlen(command.waterMaskVector) > 0;
+
+  if (hasRasterMask && hasVectorMask) {
+    cerr << "Error: --water-mask-dataset and --water-mask-vector are mutually exclusive" << endl;
+    return 1;
+  }
+  if (command.waterMaskBandProvided && !hasRasterMask) {
+    cerr << "Error: --water-mask-band requires --water-mask-dataset" << endl;
+    return 1;
+  }
+  if (command.waterMaskFieldProvided && !hasVectorMask) {
+    cerr << "Error: --water-mask-field requires --water-mask-vector" << endl;
+    return 1;
+  }
+  if (command.waterMaskBurnValueProvided && !hasVectorMask) {
+    cerr << "Error: --water-mask-burn-value requires --water-mask-vector" << endl;
+    return 1;
+  }
+  if (hasRasterMask && command.waterMaskBand < 1) {
+    cerr << "Error: --water-mask-band must be >= 1" << endl;
+    return 1;
+  }
+  if (hasVectorMask &&
+      (command.waterMaskBurnValue < 0 || command.waterMaskBurnValue > 255)) {
+    cerr << "Error: --water-mask-burn-value must be between 0 and 255" << endl;
+    return 1;
+  }
+
+  if (hasRasterMask) {
+    GDALDataset *waterMaskDataset = static_cast<GDALDataset *>(
+      GDALOpenEx(command.waterMaskDataset, GDAL_OF_RASTER | GDAL_OF_READONLY,
+                 NULL, NULL, NULL));
+    if (!waterMaskDataset) {
+      cerr << "Error: could not open water-mask dataset: "
+           << command.waterMaskDataset << endl;
+      return 1;
+    }
+    if (command.waterMaskBand > waterMaskDataset->GetRasterCount()) {
+      cerr << "Error: --water-mask-band " << command.waterMaskBand
+           << " exceeds raster band count " << waterMaskDataset->GetRasterCount()
+           << " for " << command.waterMaskDataset << endl;
+      GDALClose(waterMaskDataset);
+      return 1;
+    }
+    GDALClose(waterMaskDataset);
+  }
+
+  if (hasVectorMask) {
+    GDALDataset *waterMaskVectorDataset = static_cast<GDALDataset *>(
+      GDALOpenEx(command.waterMaskVector, GDAL_OF_VECTOR | GDAL_OF_READONLY,
+                 NULL, NULL, NULL));
+    if (!waterMaskVectorDataset) {
+      cerr << "Error: could not open water-mask vector dataset: "
+           << command.waterMaskVector << endl;
+      return 1;
+    }
+    OGRLayer *layer = waterMaskVectorDataset->GetLayer(0);
+    if (!layer) {
+      cerr << "Error: water-mask vector dataset has no readable layers: "
+           << command.waterMaskVector << endl;
+      GDALClose(waterMaskVectorDataset);
+      return 1;
+    }
+    if (command.waterMaskFieldProvided) {
+      OGRFeatureDefn *layerDefn = layer->GetLayerDefn();
+      if (!layerDefn || layerDefn->GetFieldIndex(command.waterMaskField) < 0) {
+        cerr << "Error: --water-mask-field '" << command.waterMaskField
+             << "' was not found in the first vector layer" << endl;
+        GDALClose(waterMaskVectorDataset);
+        return 1;
+      }
+    }
+    GDALClose(waterMaskVectorDataset);
+  }
+
+  return 0;
+}
+
 static bool
 fileCopy(const std::string& sourceFilename, const std::string& targetFilename) {
   FILE *fp_s = VSIFOpen(sourceFilename.c_str(), "rb");
@@ -450,7 +591,7 @@ public:
   /// http://help.agi.com/TerrainServer/RESTAPIGuide.html
   /// Example:
   /// https://assets.agi.com/stk-terrain/v1/tilesets/world/tiles/layer.json
-  void writeJsonFile(const std::string &filename, const std::string &datasetName, const std::string &outputFormat = "Terrain", const std::string &profile = "geodetic", bool writeVertexNormals = false) const {
+  void writeJsonFile(const std::string &filename, const std::string &datasetName, const std::string &outputFormat = "Terrain", const std::string &profile = "geodetic", bool writeVertexNormals = false, bool hasWaterMask = false) const {
     FILE *fp = fopen(filename.c_str(), "w");
 
     if (fp == NULL) {
@@ -474,8 +615,12 @@ public:
     }
     fprintf(fp, "  \"attribution\": \"\",\n");
     fprintf(fp, "  \"schema\": \"tms\",\n");
-    if (writeVertexNormals) {
-      fprintf(fp, "  \"extensions\": [ \"octvertexnormals\" ],\n");
+    if (writeVertexNormals || hasWaterMask) {
+      fprintf(fp, "  \"extensions\": [");
+      if (writeVertexNormals) fprintf(fp, "\"octvertexnormals\"");
+      if (writeVertexNormals && hasWaterMask) fprintf(fp, ", ");
+      if (hasWaterMask) fprintf(fp, "\"watermask\"");
+      fprintf(fp, " ],\n");
     }
     fprintf(fp, "  \"tiles\": [ \"{z}/{x}/{y}.terrain?v={version}\" ],\n");
 
@@ -632,6 +777,11 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBu
   int currentIndex = incrementIterator(iter, 0);
   setIteratorSize(iter);
   GDALDatasetReaderWithOverviews reader(tiler);
+  const TilerOptions &options = tiler.getOptions();
+  WaterMaskReader waterMaskReader(
+    options.waterMaskDataset, options.waterMaskBand,
+    options.waterMaskVector, options.waterMaskField,
+    options.waterMaskBurnValue);
 
   while (!iter.exhausted()) {
     const TileCoordinate *coordinate = iter.GridIterator::operator*();
@@ -639,6 +789,11 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBu
 
     if (serializer.mustSerializeCoordinate(coordinate)) {
       TerrainTile *tile = iter.operator*(&reader);
+      if (waterMaskReader.enabled()) {
+        std::vector<unsigned char> mask =
+          waterMaskReader.read(tiler.grid(), *coordinate);
+        tile->setWaterMask(mask.data());
+      }
       serializer.serializeTile(tile);
       delete tile;
     }
@@ -680,6 +835,11 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *comm
   int currentIndex = incrementIterator(iter, 0);
   setIteratorSize(iter);
   GDALDatasetReaderWithOverviews reader(tiler);
+  const TilerOptions &options = tiler.getOptions();
+  WaterMaskReader waterMaskReader(
+    options.waterMaskDataset, options.waterMaskBand,
+    options.waterMaskVector, options.waterMaskField,
+    options.waterMaskBurnValue);
 
   while (!iter.exhausted()) {
     const TileCoordinate *coordinate = iter.GridIterator::operator*();
@@ -687,6 +847,11 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *comm
 
     if (serializer.mustSerializeCoordinate(coordinate)) {
       MeshTile *tile = iter.operator*(&reader);
+      if (waterMaskReader.enabled()) {
+        std::vector<unsigned char> mask =
+          waterMaskReader.read(tiler.grid(), *coordinate);
+        tile->setWaterMask(mask.data());
+      }
       serializer.serializeTile(tile, writeVertexNormals);
       delete tile;
     }
@@ -739,7 +904,7 @@ runTiler(const char *inputFilename, TerrainBuild *command, Grid *grid,
       const RasterTiler tiler(poDataset, *grid, command->tilerOptions);
       buildMetadata(tiler, command, threadMetadata);
     } else if (strcmp(command->outputFormat, "Terrain") == 0) {
-      const TerrainTiler tiler(poDataset, *grid);
+      const TerrainTiler tiler(poDataset, *grid, command->tilerOptions);
       buildTerrain(*serializers->terrain, tiler, command, threadMetadata);
     } else if (strcmp(command->outputFormat, "Mesh") == 0) {
       const MeshTiler tiler(poDataset, *grid, command->tilerOptions, command->meshQualityFactor);
@@ -778,6 +943,12 @@ main(int argc, char *argv[]) {
   command.option("-f", "--output-format <format>", "specify the output format for the tiles. This is either `Terrain` (the default), `Mesh` (Chunked LOD mesh), or any format listed by `gdalinfo --formats`", TerrainBuild::setOutputFormat);
   command.option("-S", "--output-storage <storage>", "specify the output storage backend. This is either `directory` (the default) or `compact`", TerrainBuild::setOutputStorage);
   command.option("-p", "--profile <profile>", "specify the TMS profile for the tiles. This is either `geodetic` (the default) or `mercator`", TerrainBuild::setProfile);
+  command.option("-W", "--water-mask-dataset <path>", "optional raster water-mask dataset path", TerrainBuild::setWaterMaskDataset);
+  command.option("-B", "--water-mask-band <band>", "raster water-mask band index (default: 1, requires --water-mask-dataset)", TerrainBuild::setWaterMaskBand);
+  command.option("-Y", "--water-mask-vector <path>", "optional vector water-mask dataset path (mutually exclusive with --water-mask-dataset)", TerrainBuild::setWaterMaskVector);
+  command.option("-F", "--water-mask-field <field>", "optional vector field used to filter features when rasterizing (requires --water-mask-vector)", TerrainBuild::setWaterMaskField);
+  command.option("-U", "--water-mask-burn-value <value>", "burn value used while rasterizing vector masks (0-255, default: 255, requires --water-mask-vector)", TerrainBuild::setWaterMaskBurnValue);
+  command.option("-H", "--strict-height-validation", "reject non-finite and out-of-range elevation values instead of encoding them", TerrainBuild::setStrictHeightValidation);
   command.option("-c", "--thread-count <count>", "specify the number of threads to use for tile generation. On multicore machines this defaults to the number of CPUs", TerrainBuild::setThreadCount);
   command.option("-t", "--tile-size <size>", "specify the size of the tiles in pixels. This defaults to 65 for terrain tiles and 256 for other GDAL formats", TerrainBuild::setTileSize);
   command.option("-s", "--start-zoom <zoom>", "specify the zoom level to start at. This should be greater than the end zoom level", TerrainBuild::setStartZoom);
@@ -800,6 +971,56 @@ main(int argc, char *argv[]) {
 
   GDALAllRegister();
 
+  if (command.strictHeightValidation &&
+      strcmp(command.outputFormat, "Terrain") == 0) {
+    GDALDataset *strictDataset = static_cast<GDALDataset *>(
+      GDALOpen(command.getInputFilename(), GA_ReadOnly));
+    if (!strictDataset) {
+      cerr << "Error: strict height validation could not open source dataset" << endl;
+      return 1;
+    }
+    GDALRasterBand *band = strictDataset->GetRasterBand(1);
+    if (!band) {
+      GDALClose(strictDataset);
+      cerr << "Error: strict height validation requires at least one raster band" << endl;
+      return 1;
+    }
+
+    double minMax[2] = {0.0, 0.0};
+    if (band->ComputeRasterMinMax(FALSE, minMax) != CE_None) {
+      GDALClose(strictDataset);
+      cerr << "Error: strict height validation could not read source elevations" << endl;
+      return 1;
+    }
+    double minimum = minMax[0];
+    double maximum = minMax[1];
+    int nodataSuccess = FALSE;
+    double nodata = band->GetNoDataValue(&nodataSuccess);
+    if (nodataSuccess) {
+      if (nodata < -1000.0 || nodata > 12107.0) {
+        GDALClose(strictDataset);
+        cerr << "Error: strict height validation rejects NODATA elevation outside the Terrain range" << endl;
+        return 1;
+      }
+    }
+    if (!std::isfinite(minimum) || !std::isfinite(maximum)) {
+      GDALClose(strictDataset);
+      cerr << "Error: strict height validation failed: non-finite elevation" << endl;
+      return 1;
+    }
+    if (minimum < -1000.0) {
+      GDALClose(strictDataset);
+      cerr << "Error: strict height validation failed: elevation below -1000 m" << endl;
+      return 1;
+    }
+    if (maximum > 12107.0) {
+      GDALClose(strictDataset);
+      cerr << "Error: strict height validation failed: elevation above 12107 m" << endl;
+      return 1;
+    }
+    GDALClose(strictDataset);
+  }
+
   if (strcmp(command.outputStorage, "directory") != 0 &&
       strcmp(command.outputStorage, "compact") != 0) {
     cerr << "Error: Unknown output storage: " << command.outputStorage << endl;
@@ -811,6 +1032,18 @@ main(int argc, char *argv[]) {
     cerr << "Error: Compact storage supports only Terrain and Mesh output formats" << endl;
     return 1;
   }
+  if (validateWaterMaskOptions(command)) {
+    return 1;
+  }
+  command.tilerOptions.waterMaskDataset = command.waterMaskDataset ?
+    command.waterMaskDataset : "";
+  command.tilerOptions.waterMaskBand = command.waterMaskBand;
+  command.tilerOptions.waterMaskVector = command.waterMaskVector ?
+    command.waterMaskVector : "";
+  command.tilerOptions.waterMaskField = command.waterMaskField ?
+    command.waterMaskField : "";
+  command.tilerOptions.waterMaskBurnValue = command.waterMaskBurnValue;
+  command.tilerOptions.strictHeightValidation = command.strictHeightValidation;
 
   // Set the output type
   if (command.verbosity > 1) {
@@ -980,7 +1213,10 @@ main(int argc, char *argv[]) {
     const size_t rfindpos = datasetName.rfind('.');
     if (std::string::npos != rfindpos) datasetName = datasetName.erase(rfindpos);
 
-    metadata->writeJsonFile(filename, datasetName, std::string(command.outputFormat), std::string(command.profile), command.vertexNormals);
+    metadata->writeJsonFile(filename, datasetName, std::string(command.outputFormat),
+                            std::string(command.profile), command.vertexNormals,
+                            command.waterMaskDataset != NULL ||
+                            command.waterMaskVector != NULL);
     delete metadata;
   }
 

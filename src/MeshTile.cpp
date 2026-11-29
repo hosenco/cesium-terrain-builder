@@ -194,12 +194,14 @@ static inline Coordinate<unsigned char> octEncode(const CRSVertex &vector, doubl
 
 MeshTile::MeshTile():
   Tile(),
-  mChildren(0)
+  mChildren(0),
+  mWaterMask(1, 0)
 {}
 
 MeshTile::MeshTile(const TileCoordinate &coord):
   Tile(coord),
-  mChildren(0)
+  mChildren(0),
+  mWaterMask(1, 0)
 {}
 
 /**
@@ -231,6 +233,9 @@ MeshTile::writeFile(CTBOutputStream &ostream, bool writeVertexNormals) const {
   cartesianBoundingSphere.fromPoints(cartesianVertices);
   cartesianBounds.fromPoints(cartesianVertices);
   bounds.fromPoints(mMesh.vertices);
+  if (!std::isfinite(bounds.min.z) || !std::isfinite(bounds.max.z)) {
+    throw CTBException("Mesh height bounds contain a non-finite value");
+  }
 
 
   // # Write the mesh header data:
@@ -326,6 +331,15 @@ MeshTile::writeFile(CTBOutputStream &ostream, bool writeVertexNormals) const {
     writeEdgeIndices<uint16_t>(ostream, mMesh, bounds.min.y, 1);
     writeEdgeIndices<uint16_t>(ostream, mMesh, bounds.max.x, 0);
     writeEdgeIndices<uint16_t>(ostream, mMesh, bounds.max.y, 1);
+  }
+
+  // Quantized-mesh water mask extension (extension ID 2).
+  if (!mWaterMask.empty()) {
+    unsigned char extensionId = 2;
+    ostream.write(&extensionId, sizeof(unsigned char));
+    int extensionLength = static_cast<int>(mWaterMask.size());
+    ostream.write(&extensionLength, sizeof(int));
+    ostream.write(mWaterMask.data(), static_cast<uint32_t>(mWaterMask.size()));
   }
 
   // # Write 'Oct-Encoded Per-Vertex Normals' for Terrain Lighting:
@@ -444,4 +458,30 @@ const Mesh & MeshTile::getMesh() const {
 
 Mesh & MeshTile::getMesh() {
   return mMesh;
+}
+
+void
+MeshTile::setWaterMask(const unsigned char *mask) {
+  if (mask == NULL) {
+    throw CTBException("Water mask is null");
+  }
+
+  bool allLand = true;
+  bool allWater = true;
+  for (unsigned int i = 0; i < 256 * 256; ++i) {
+    allLand = allLand && mask[i] == 0;
+    allWater = allWater && mask[i] != 0;
+  }
+  if (allLand) {
+    mWaterMask.assign(1, 0);
+  } else if (allWater) {
+    mWaterMask.assign(1, 1);
+  } else {
+    mWaterMask.assign(mask, mask + 256 * 256);
+  }
+}
+
+const std::vector<unsigned char> &
+MeshTile::getWaterMask() const {
+  return mWaterMask;
 }

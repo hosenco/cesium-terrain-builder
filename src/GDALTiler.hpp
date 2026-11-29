@@ -44,6 +44,18 @@ struct ctb::TilerOptions {
   double warpMemoryLimit = 0.0; // default to GDAL internal setting
   /// The warp resampling algorithm
   GDALResampleAlg resampleAlg = GRA_Average; // recommended by GDAL maintainer
+  /// Optional raster water-mask dataset path.
+  std::string waterMaskDataset;
+  /// Band index used for the raster water-mask dataset.
+  int waterMaskBand = 1;
+  /// Optional vector water-mask dataset path.
+  std::string waterMaskVector;
+  /// Optional field name used to filter vector water-mask features.
+  std::string waterMaskField;
+  /// Burn value used when rasterizing vector water-mask features.
+  int waterMaskBurnValue = 255;
+  /// Reject non-finite and out-of-Terrain-encoding elevations.
+  bool strictHeightValidation = false;
 };
 
 /**
@@ -137,6 +149,12 @@ public:
   inline const Grid &
   grid() const {
     return mGrid;
+  }
+
+  /// Get the tiler options.
+  inline const TilerOptions &
+  getOptions() const {
+    return options;
   }
 
   /// Get the dataset bounds in EPSG:4326 coordinates

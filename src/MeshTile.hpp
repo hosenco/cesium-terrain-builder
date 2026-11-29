@@ -100,6 +100,14 @@ public:
   void
   setAllChildren(bool on = true);
 
+  /// Set a 256x256 water mask. Non-zero bytes denote water.
+  void
+  setWaterMask(const unsigned char *mask);
+
+  /// Get the 1-byte or 65536-byte water mask payload.
+  const std::vector<unsigned char> &
+  getWaterMask() const;
+
   /// Get the mesh data as a const object
   const ctb::Mesh & getMesh() const;
 
@@ -114,6 +122,7 @@ protected:
 private:
 
   char mChildren;               ///< The child flags
+  std::vector<unsigned char> mWaterMask;
 
   /**
    * @brief Bit flags defining child tile existence
