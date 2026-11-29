@@ -769,7 +769,7 @@ buildGDAL(GDALSerializer &serializer, const RasterTiler &tiler, TerrainBuild *co
 
 /// Output terrain tiles represented by a tiler to a directory
 static void
-buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBuild *command, TerrainMetadata *metadata) {
+buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBuild *command, TerrainMetadata *metadata, int threadIndex, int threadCount) {
   i_zoom startZoom = (command->startZoom < 0) ? tiler.maxZoomLevel() : command->startZoom,
     endZoom = (command->endZoom < 0) ? 0 : command->endZoom;
 
@@ -787,7 +787,8 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBu
     const TileCoordinate *coordinate = iter.GridIterator::operator*();
     if (metadata) metadata->add(tiler.grid(), coordinate);
 
-    if (serializer.mustSerializeCoordinate(coordinate)) {
+    if (serializer.ownsCoordinate(coordinate, threadIndex, threadCount) &&
+        serializer.mustSerializeCoordinate(coordinate)) {
       TerrainTile *tile = iter.operator*(&reader);
       if (waterMaskReader.enabled()) {
         std::vector<unsigned char> mask =
@@ -805,7 +806,7 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBu
 
 /// Output mesh tiles represented by a tiler to a directory
 static void
-buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *command, TerrainMetadata *metadata, bool writeVertexNormals = false) {
+buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *command, TerrainMetadata *metadata, bool writeVertexNormals, int threadIndex, int threadCount) {
   i_zoom startZoom = (command->startZoom < 0) ? tiler.maxZoomLevel() : command->startZoom,
     endZoom = (command->endZoom < 0) ? 0 : command->endZoom;
 
@@ -845,7 +846,8 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *comm
     const TileCoordinate *coordinate = iter.GridIterator::operator*();
     if (metadata) metadata->add(tiler.grid(), coordinate);
 
-    if (serializer.mustSerializeCoordinate(coordinate)) {
+    if (serializer.ownsCoordinate(coordinate, threadIndex, threadCount) &&
+        serializer.mustSerializeCoordinate(coordinate)) {
       MeshTile *tile = iter.operator*(&reader);
       if (waterMaskReader.enabled()) {
         std::vector<unsigned char> mask =
@@ -889,7 +891,8 @@ buildMetadata(const RasterTiler &tiler, TerrainBuild *command, TerrainMetadata *
  */
 static int
 runTiler(const char *inputFilename, TerrainBuild *command, Grid *grid,
-         TerrainMetadata *metadata, TileSerializers *serializers) {
+         TerrainMetadata *metadata, TileSerializers *serializers,
+         int threadIndex, int threadCount) {
   GDALDataset  *poDataset = (GDALDataset *) GDALOpen(inputFilename, GA_ReadOnly);
   if (poDataset == NULL) {
     cerr << "Error: could not open GDAL dataset" << endl;
@@ -905,10 +908,12 @@ runTiler(const char *inputFilename, TerrainBuild *command, Grid *grid,
       buildMetadata(tiler, command, threadMetadata);
     } else if (strcmp(command->outputFormat, "Terrain") == 0) {
       const TerrainTiler tiler(poDataset, *grid, command->tilerOptions);
-      buildTerrain(*serializers->terrain, tiler, command, threadMetadata);
+      buildTerrain(*serializers->terrain, tiler, command, threadMetadata,
+                   threadIndex, threadCount);
     } else if (strcmp(command->outputFormat, "Mesh") == 0) {
       const MeshTiler tiler(poDataset, *grid, command->tilerOptions, command->meshQualityFactor);
-      buildMesh(*serializers->mesh, tiler, command, threadMetadata, command->vertexNormals);
+      buildMesh(*serializers->mesh, tiler, command, threadMetadata,
+                command->vertexNormals, threadIndex, threadCount);
     } else {                    // it's a GDAL format
       const RasterTiler tiler(poDataset, *grid, command->tilerOptions);
       buildGDAL(*serializers->gdal, tiler, command, threadMetadata);
@@ -1108,10 +1113,10 @@ main(int argc, char *argv[]) {
   // Instantiate the threads using futures from a packaged_task
   for (int i = 0; i < threadCount ; ++i) {
     packaged_task<int(const char *, TerrainBuild *, Grid *, TerrainMetadata *,
-                      TileSerializers *)> task(runTiler); // wrap the function
+                      TileSerializers *, int, int)> task(runTiler); // wrap the function
     tasks.push_back(task.get_future()); // get a future
     thread(move(task), command.getInputFilename(), &command, &grid, metadata,
-           &serializers).detach(); // launch on a thread
+           &serializers, i, threadCount).detach(); // launch on a thread
   }
 
   // Synchronise the completion of the threads
@@ -1180,7 +1185,8 @@ main(int argc, char *argv[]) {
         }
         missingTileName = createEmptyRootElevationFile(missingTileName, grid, missingTileCoord);
         const int rootResult =
-          runTiler(missingTileName.c_str(), &command, &grid, NULL, &serializers);
+          runTiler(missingTileName.c_str(), &command, &grid, NULL, &serializers,
+                   0, 1);
         VSIUnlink(missingTileName.c_str());
         if (rootResult) {
           if (serializers.gdal) serializers.gdal->endSerialization();

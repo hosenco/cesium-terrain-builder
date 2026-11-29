@@ -48,6 +48,25 @@ int main(int argc, char **argv) {
   require(argc == 2, "Expected a temporary output directory");
   VSIRmdirRecursive(argv[1]);
 
+  ctb::CTBCompactTileSerializer partitionSerializer(argv[1], false);
+  const ctb::i_zoom zoom = 10;
+  for (int y = 0; y < 512; ++y) {
+    for (int x = 0; x < 512; ++x) {
+      ctb::TileCoordinate coordinate(zoom, x, y);
+      int owners = 0;
+      for (int threadIndex = 0; threadIndex < 8; ++threadIndex) {
+        if (partitionSerializer.ownsCoordinate(&coordinate, threadIndex, 8))
+          ++owners;
+      }
+      require(owners == 1,
+              "Each compact tile coordinate must be assigned to exactly one thread");
+      int expectedOwner =
+        ((y / 128) + (x / 128)) % 8;
+      require(partitionSerializer.ownsCoordinate(&coordinate, expectedOwner, 8),
+              "Tile must belong to the expected fixed bundle partition");
+    }
+  }
+
   ctb::TerrainTile tile(ctb::TileCoordinate(3, 4, 5));
   ctb::CTBCompactTileSerializer serializer(argv[1], false);
   serializer.startSerialization();

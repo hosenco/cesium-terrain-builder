@@ -94,3 +94,15 @@ bool ctb::CTBCompactTileSerializer::hasTile(
   const ctb::TileCoordinate *coordinate) const {
   return mwriter.hasTile(coordinate->zoom, coordinate->x, coordinate->y);
 }
+
+bool ctb::CTBCompactTileSerializer::ownsCoordinate(
+  const ctb::TileCoordinate *coordinate,
+  int threadIndex, int threadCount) const {
+  if (threadCount <= 0 || threadIndex < 0 || threadIndex >= threadCount)
+    return false;
+
+  const int bundleRow = coordinate->y / 128;
+  const int bundleColumn = coordinate->x / 128;
+  const int owner = (bundleRow + bundleColumn) % threadCount;
+  return owner == threadIndex;
+}

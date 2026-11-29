@@ -24,6 +24,8 @@ public:
                              bool writeVertexNormals = false);
   virtual void endSerialization();
   bool hasTile(const ctb::TileCoordinate *coordinate) const;
+  virtual bool ownsCoordinate(const ctb::TileCoordinate *coordinate,
+                              int threadIndex, int threadCount) const override;
 
 private:
   EsriCompactCacheV2Writer mwriter;

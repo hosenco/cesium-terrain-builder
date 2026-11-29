@@ -40,6 +40,11 @@ public:
   /// Returns if the specified Tile Coordinate should be serialized
   virtual bool mustSerializeCoordinate(const ctb::TileCoordinate *coordinate) = 0;
 
+  /// Returns whether this worker owns the coordinate's Compact bundle.
+  virtual bool ownsCoordinate(const ctb::TileCoordinate *, int, int) const {
+    return true;
+  }
+
   /// Serialize a MeshTile to the store
   virtual bool serializeTile(const ctb::MeshTile *tile, bool writeVertexNormals = false) = 0;
 
