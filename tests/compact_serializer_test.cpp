@@ -5,6 +5,7 @@
 
 #include "cpl_vsi.h"
 #include "CTBCompactTileSerializer.hpp"
+#include "CTBFileTileSerializer.hpp"
 #include "CTBOutputStream.hpp"
 #include "EsriCompactCacheV2Writer.hpp"
 #include "TerrainTile.hpp"
@@ -47,6 +48,19 @@ static std::vector<unsigned char> inflatePayload(
 int main(int argc, char **argv) {
   require(argc == 2, "Expected a temporary output directory");
   VSIRmdirRecursive(argv[1]);
+
+  ctb::CTBFileTileSerializer fileSerializer(argv[1], false);
+  for (int y = 0; y < 512; ++y) {
+    for (int x = 0; x < 512; ++x) {
+      ctb::TileCoordinate coordinate(10, x, y);
+      int owners = 0;
+      for (int threadIndex = 0; threadIndex < 8; ++threadIndex) {
+        if (fileSerializer.ownsCoordinate(&coordinate, threadIndex, 8))
+          ++owners;
+      }
+      require(owners == 1, "Each file tile coordinate must be owned by exactly one thread");
+    }
+  }
 
   ctb::CTBCompactTileSerializer partitionSerializer(argv[1], false);
   const ctb::i_zoom zoom = 10;

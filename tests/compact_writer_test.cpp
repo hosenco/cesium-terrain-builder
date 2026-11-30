@@ -57,6 +57,21 @@ int main(int argc, char **argv) {
   require(writer.readTile(9, 256, 128) == std::vector<unsigned char>(1, 'd'),
           "Non-zero bundle columns should remain distinct");
 
+  std::vector<ctb::EsriCompactCacheV2Writer::TileWrite> batch;
+  batch.push_back(ctb::EsriCompactCacheV2Writer::TileWrite(
+    11, 129, 129, std::vector<unsigned char>(1, 'x')));
+  batch.push_back(ctb::EsriCompactCacheV2Writer::TileWrite(
+    11, 130, 129, std::vector<unsigned char>(1, 'y')));
+  batch.push_back(ctb::EsriCompactCacheV2Writer::TileWrite(
+    11, 131, 129, std::vector<unsigned char>(1, 'z')));
+  require(writer.writeTiles(batch), "Batch bundle write should succeed");
+  require(writer.readTile(11, 129, 129) == std::vector<unsigned char>(1, 'x'),
+          "First batched tile should remain readable");
+  require(writer.readTile(11, 130, 129) == std::vector<unsigned char>(1, 'y'),
+          "Second batched tile should remain readable");
+  require(writer.readTile(11, 131, 129) == std::vector<unsigned char>(1, 'z'),
+          "Third batched tile should remain readable");
+
   std::vector<std::thread> workers;
   for (unsigned int i = 0; i < 16; ++i) {
     workers.push_back(std::thread([&, i]() {

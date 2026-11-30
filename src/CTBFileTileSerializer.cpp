@@ -103,6 +103,16 @@ bool ctb::CTBFileTileSerializer::mustSerializeCoordinate(const ctb::TileCoordina
   return !fileExists(filename);
 }
 
+bool ctb::CTBFileTileSerializer::ownsCoordinate(
+  const ctb::TileCoordinate *coordinate,
+  int threadIndex, int threadCount) const {
+  if (threadCount <= 0 || threadIndex < 0 || threadIndex >= threadCount)
+    return false;
+
+  const int partition = (coordinate->y / 128 + coordinate->x / 128) % threadCount;
+  return partition == threadIndex;
+}
+
 /**
  * @details 
  * Serialize a GDALTile to the Directory store

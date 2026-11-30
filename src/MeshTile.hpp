@@ -45,6 +45,8 @@ class CTB_DLL ctb::MeshTile :
   friend class MeshTiler;
 
 public:
+  static bool
+  usesUint32Indices(int vertexCount);
 
   /// Create an empty mesh tile object
   MeshTile();

@@ -63,8 +63,8 @@ namespace {
 }
 
 ctb::CTBCompactTileSerializer::CTBCompactTileSerializer(
-  const std::string &outputDir, bool resume) :
-  mwriter(outputDir), mresume(resume) {}
+  const std::string &outputDir, bool resume, bool useBundleLocks) :
+  mwriter(outputDir, useBundleLocks), mresume(resume) {}
 
 void ctb::CTBCompactTileSerializer::startSerialization() {}
 
@@ -86,6 +86,33 @@ bool ctb::CTBCompactTileSerializer::serializeTile(
   GzipMemoryOutputStream output;
   tile->writeFile(output, writeVertexNormals);
   return mwriter.writeTile(tile->zoom, tile->x, tile->y, output.finish());
+}
+
+bool ctb::CTBCompactTileSerializer::serializeTerrainTiles(
+  const std::vector<const ctb::TerrainTile *> &tiles) {
+  std::vector<EsriCompactCacheV2Writer::TileWrite> writes;
+  writes.reserve(tiles.size());
+  for (size_t i = 0; i < tiles.size(); ++i) {
+    GzipMemoryOutputStream output;
+    tiles[i]->writeFile(output);
+    writes.push_back(EsriCompactCacheV2Writer::TileWrite(
+      tiles[i]->zoom, tiles[i]->x, tiles[i]->y, output.finish()));
+  }
+  return mwriter.writeTiles(writes);
+}
+
+bool ctb::CTBCompactTileSerializer::serializeMeshTiles(
+  const std::vector<const ctb::MeshTile *> &tiles,
+  bool writeVertexNormals) {
+  std::vector<EsriCompactCacheV2Writer::TileWrite> writes;
+  writes.reserve(tiles.size());
+  for (size_t i = 0; i < tiles.size(); ++i) {
+    GzipMemoryOutputStream output;
+    tiles[i]->writeFile(output, writeVertexNormals);
+    writes.push_back(EsriCompactCacheV2Writer::TileWrite(
+      tiles[i]->zoom, tiles[i]->x, tiles[i]->y, output.finish()));
+  }
+  return mwriter.writeTiles(writes);
 }
 
 void ctb::CTBCompactTileSerializer::endSerialization() {}

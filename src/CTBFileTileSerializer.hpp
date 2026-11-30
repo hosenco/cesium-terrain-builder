@@ -58,6 +58,8 @@ public:
 
   /// Serialization finished, releases any resources loaded
   virtual void endSerialization() {};
+  virtual bool ownsCoordinate(const ctb::TileCoordinate *coordinate,
+                              int threadIndex, int threadCount) const override;
 
 
   /// Create a filename for a tile coordinate

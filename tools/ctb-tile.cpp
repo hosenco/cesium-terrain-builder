@@ -42,6 +42,7 @@
 #include <mutex>
 #include <future>
 #include <cmath>
+#include <chrono>
 
 #include "cpl_multiproc.h"      // for CPLGetNumCPUs
 #include "cpl_vsi.h"            // for virtual filesystem
@@ -67,6 +68,7 @@ static const char *osDirSep = "\\";
 #else
 static const char *osDirSep = "/";
 #endif
+static const size_t kCompactFlushBatchSize = 256;
 
 /// Handle the terrain build CLI options
 class TerrainBuild : public Command {
@@ -407,6 +409,39 @@ showProgress(int currentIndex, string filename) {
 int
 showProgress(int currentIndex) {
   return progressFunc(currentIndex / (double) iteratorSize, NULL, NULL);
+}
+
+static void
+logCompactFlush(const char *kind, const TileCoordinate &coordinate,
+                size_t tileCount, int verbosity) {
+  if (verbosity < 1) return;
+
+  static std::mutex logMutex;
+  std::lock_guard<std::mutex> lock(logMutex);
+  cout << "[compact] flushed " << kind
+       << " z=" << coordinate.zoom
+       << " x=" << coordinate.x
+       << " y=" << coordinate.y
+       << " tiles=" << tileCount
+       << " thread=" << this_thread::get_id()
+       << endl;
+}
+
+static void
+logSlowStep(const char *kind, const char *step, const TileCoordinate &coordinate,
+            long long elapsedMs, int verbosity) {
+  if (verbosity < 1 || elapsedMs < 5000) return;
+
+  static std::mutex logMutex;
+  std::lock_guard<std::mutex> lock(logMutex);
+  cout << "[slow] " << kind
+       << " step=" << step
+       << " z=" << coordinate.zoom
+       << " x=" << coordinate.x
+       << " y=" << coordinate.y
+       << " elapsedMs=" << elapsedMs
+       << " thread=" << this_thread::get_id()
+       << endl;
 }
 
 static bool
@@ -823,7 +858,10 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler,
       if (compactSerializer) {
         const unsigned long long key = bundleKey(*coordinate);
         if (hasActiveBundle && key != activeBundleKey && !bundleBuffer.empty()) {
+          const TileCoordinate flushCoordinate = *bundleBuffer.front();
           compactSerializer->serializeTerrainTiles(bundleBuffer);
+          logCompactFlush("terrain", flushCoordinate, bundleBuffer.size(),
+                          command->verbosity);
           for (size_t b = 0; b < bundleBuffer.size(); ++b) delete bundleBuffer[b];
           bundleBuffer.clear();
         }
@@ -839,6 +877,14 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler,
       }
       if (compactSerializer) {
         bundleBuffer.push_back(tile);
+        if (bundleBuffer.size() >= kCompactFlushBatchSize) {
+          const TileCoordinate flushCoordinate = *bundleBuffer.front();
+          compactSerializer->serializeTerrainTiles(bundleBuffer);
+          logCompactFlush("terrain", flushCoordinate, bundleBuffer.size(),
+                          command->verbosity);
+          for (size_t b = 0; b < bundleBuffer.size(); ++b) delete bundleBuffer[b];
+          bundleBuffer.clear();
+        }
       } else {
         serializer.serializeTile(tile);
         delete tile;
@@ -851,7 +897,10 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler,
   }
 
   if (compactSerializer && !bundleBuffer.empty()) {
+    const TileCoordinate flushCoordinate = *bundleBuffer.front();
     compactSerializer->serializeTerrainTiles(bundleBuffer);
+    logCompactFlush("terrain", flushCoordinate, bundleBuffer.size(),
+                    command->verbosity);
     for (size_t b = 0; b < bundleBuffer.size(); ++b) delete bundleBuffer[b];
   }
 }
@@ -911,7 +960,10 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler,
       if (compactSerializer) {
         const unsigned long long key = bundleKey(*coordinate);
         if (hasActiveBundle && key != activeBundleKey && !bundleBuffer.empty()) {
+          const TileCoordinate flushCoordinate = *bundleBuffer.front();
           compactSerializer->serializeMeshTiles(bundleBuffer, writeVertexNormals);
+          logCompactFlush("mesh", flushCoordinate, bundleBuffer.size(),
+                          command->verbosity);
           for (size_t b = 0; b < bundleBuffer.size(); ++b) delete bundleBuffer[b];
           bundleBuffer.clear();
         }
@@ -919,14 +971,33 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler,
         hasActiveBundle = true;
       }
 
+      const auto createStart = std::chrono::steady_clock::now();
       MeshTile *tile = iter.operator*(&reader);
+      const auto createEnd = std::chrono::steady_clock::now();
+      const long long createMs = std::chrono::duration_cast<
+        std::chrono::milliseconds>(createEnd - createStart).count();
+      logSlowStep("mesh", "create", *coordinate, createMs, command->verbosity);
       if (waterMaskReader.enabled()) {
+        const auto maskStart = std::chrono::steady_clock::now();
         std::vector<unsigned char> mask =
           waterMaskReader.read(tiler.grid(), *coordinate);
+        const auto maskEnd = std::chrono::steady_clock::now();
+        const long long maskMs = std::chrono::duration_cast<
+          std::chrono::milliseconds>(maskEnd - maskStart).count();
+        logSlowStep("mesh", "water-mask", *coordinate, maskMs,
+                    command->verbosity);
         tile->setWaterMask(mask.data());
       }
       if (compactSerializer) {
         bundleBuffer.push_back(tile);
+        if (bundleBuffer.size() >= kCompactFlushBatchSize) {
+          const TileCoordinate flushCoordinate = *bundleBuffer.front();
+          compactSerializer->serializeMeshTiles(bundleBuffer, writeVertexNormals);
+          logCompactFlush("mesh", flushCoordinate, bundleBuffer.size(),
+                          command->verbosity);
+          for (size_t b = 0; b < bundleBuffer.size(); ++b) delete bundleBuffer[b];
+          bundleBuffer.clear();
+        }
       } else {
         serializer.serializeTile(tile, writeVertexNormals);
         delete tile;
@@ -939,7 +1010,10 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler,
   }
 
   if (compactSerializer && !bundleBuffer.empty()) {
+    const TileCoordinate flushCoordinate = *bundleBuffer.front();
     compactSerializer->serializeMeshTiles(bundleBuffer, writeVertexNormals);
+    logCompactFlush("mesh", flushCoordinate, bundleBuffer.size(),
+                    command->verbosity);
     for (size_t b = 0; b < bundleBuffer.size(); ++b) delete bundleBuffer[b];
   }
 }
