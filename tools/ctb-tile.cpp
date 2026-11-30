@@ -34,6 +34,7 @@
  */
 
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string.h>             // for strcmp
 #include <stdlib.h>             // for atoi
@@ -41,6 +42,8 @@
 #include <mutex>
 #include <future>
 #include <cmath>
+#include <algorithm>
+#include <unordered_map>
 
 #include "cpl_multiproc.h"      // for CPLGetNumCPUs
 #include "cpl_vsi.h"            // for virtual filesystem
@@ -319,6 +322,119 @@ struct TileSerializers {
 
   TileSerializers() : gdal(NULL), terrain(NULL), mesh(NULL) {}
 };
+
+struct BundleCoordinates {
+  std::vector<TileCoordinate> coordinates;
+};
+
+static unsigned long long
+bundleKey(const TileCoordinate &coordinate) {
+  const unsigned long long zoom =
+    static_cast<unsigned long long>(coordinate.zoom) & 0xffffULL;
+  const unsigned long long bundleRow =
+    (static_cast<unsigned long long>(coordinate.y) / 128ULL) & 0xffffffULL;
+  const unsigned long long bundleColumn =
+    (static_cast<unsigned long long>(coordinate.x) / 128ULL) & 0xffffffULL;
+  return (zoom << 48) | (bundleRow << 24) | bundleColumn;
+}
+
+template<typename TIterator>
+static std::vector<BundleCoordinates>
+collectBundleCoordinates(TIterator &iter) {
+  std::vector<BundleCoordinates> bundles;
+  std::unordered_map<unsigned long long, size_t> bundleIndexes;
+
+  while (!iter.exhausted()) {
+    const TileCoordinate *coordinate = iter.GridIterator::operator*();
+    const unsigned long long key = bundleKey(*coordinate);
+    std::unordered_map<unsigned long long, size_t>::iterator found =
+      bundleIndexes.find(key);
+    size_t index;
+    if (found == bundleIndexes.end()) {
+      index = bundles.size();
+      bundleIndexes[key] = index;
+      bundles.push_back(BundleCoordinates());
+    } else {
+      index = found->second;
+    }
+
+    bundles[index].coordinates.push_back(*coordinate);
+    ++iter;
+  }
+  return bundles;
+}
+
+static std::vector<std::vector<TileCoordinate> >
+planCompactTileTasks(const char *inputFilename, TerrainBuild *command,
+                     Grid *grid, int threadCount) {
+  std::vector<std::vector<TileCoordinate> > tasks;
+  if (threadCount <= 1 || command->metadata) {
+    return tasks;
+  }
+  if (strcmp(command->outputStorage, "compact") != 0) {
+    return tasks;
+  }
+  if (strcmp(command->outputFormat, "Terrain") != 0 &&
+      strcmp(command->outputFormat, "Mesh") != 0) {
+    return tasks;
+  }
+  tasks.resize(threadCount);
+
+  GDALDataset *poDataset = (GDALDataset *) GDALOpen(inputFilename, GA_ReadOnly);
+  if (poDataset == NULL) {
+    throw CTBException("Could not open GDAL dataset for task planning");
+  }
+
+  try {
+    const i_zoom startZoom =
+      (command->startZoom < 0) ? RasterTiler(poDataset, *grid,
+        command->tilerOptions).maxZoomLevel() : command->startZoom;
+    const i_zoom endZoom = (command->endZoom < 0) ? 0 : command->endZoom;
+
+    std::vector<BundleCoordinates> bundles;
+    if (strcmp(command->outputFormat, "Terrain") == 0) {
+      const TerrainTiler tiler(poDataset, *grid, command->tilerOptions);
+      TerrainIterator iter(tiler, startZoom, endZoom);
+      bundles = collectBundleCoordinates(iter);
+    } else {
+      const MeshTiler tiler(poDataset, *grid, command->tilerOptions,
+                            command->meshQualityFactor);
+      MeshIterator iter(tiler, startZoom, endZoom);
+      bundles = collectBundleCoordinates(iter);
+    }
+
+    std::vector<size_t> bundleOrder(bundles.size());
+    for (size_t i = 0; i < bundles.size(); ++i) {
+      bundleOrder[i] = i;
+    }
+    std::sort(bundleOrder.begin(), bundleOrder.end(),
+      [&bundles](size_t left, size_t right) {
+        return bundles[left].coordinates.size() > bundles[right].coordinates.size();
+      });
+
+    std::vector<size_t> threadLoad(threadCount, 0);
+    for (size_t i = 0; i < bundleOrder.size(); ++i) {
+      size_t targetThread = 0;
+      for (size_t t = 1; t < threadLoad.size(); ++t) {
+        if (threadLoad[t] < threadLoad[targetThread]) {
+          targetThread = t;
+        }
+      }
+
+      std::vector<TileCoordinate> &threadTasks = tasks[targetThread];
+      const std::vector<TileCoordinate> &bundleTasks =
+        bundles[bundleOrder[i]].coordinates;
+      threadTasks.insert(threadTasks.end(), bundleTasks.begin(), bundleTasks.end());
+      threadLoad[targetThread] += bundleTasks.size();
+    }
+  } catch (...) {
+    GDALClose(poDataset);
+    throw;
+  }
+
+  GDALClose(poDataset);
+  return tasks;
+}
 
 /**
  * Increment a TilerIterator whilst cooperating between threads
@@ -630,11 +746,21 @@ public:
     else {
       fprintf(fp, "  \"projection\": \"EPSG:3857\",\n");
     }
+    double minX = bounds.getMinX();
+    double minY = bounds.getMinY();
+    double maxX = bounds.getMaxX();
+    double maxY = bounds.getMaxY();
+    if (strcmp(profile.c_str(), "geodetic") == 0) {
+      minX = std::max(minX, -180.0);
+      minY = std::max(minY, -90.0);
+      maxX = std::min(maxX, 180.0);
+      maxY = std::min(maxY, 90.0);
+    }
     fprintf(fp, "  \"bounds\": [ %.2f, %.2f, %.2f, %.2f ],\n",
-      bounds.getMinX(),
-      bounds.getMinY(),
-      bounds.getMaxX(),
-      bounds.getMaxY());
+      minX,
+      minY,
+      maxX,
+      maxY);
 
     fprintf(fp, "  \"available\": [\n");
     for (size_t i = 0, icount = levels.size(); i < icount; i++) {
@@ -749,7 +875,7 @@ buildGDAL(GDALSerializer &serializer, const RasterTiler &tiler, TerrainBuild *co
     endZoom = (command->endZoom < 0) ? 0 : command->endZoom;
 
   RasterIterator iter(tiler, startZoom, endZoom);
-  int currentIndex = incrementIterator(iter, 0);
+  int currentIndex = 0;
   setIteratorSize(iter);
 
   while (!iter.exhausted()) {
@@ -762,20 +888,21 @@ buildGDAL(GDALSerializer &serializer, const RasterTiler &tiler, TerrainBuild *co
       delete tile;
     }
 
-    currentIndex = incrementIterator(iter, currentIndex);
+    ++iter;
+    ++currentIndex;
     showProgress(currentIndex);
   }
 }
 
 /// Output terrain tiles represented by a tiler to a directory
 static void
-buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBuild *command, TerrainMetadata *metadata, int threadIndex, int threadCount) {
+buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler,
+             TerrainBuild *command, TerrainMetadata *metadata,
+             int threadIndex, int threadCount,
+             const std::vector<TileCoordinate> *taskCoordinates) {
   i_zoom startZoom = (command->startZoom < 0) ? tiler.maxZoomLevel() : command->startZoom,
     endZoom = (command->endZoom < 0) ? 0 : command->endZoom;
 
-  TerrainIterator iter(tiler, startZoom, endZoom);
-  int currentIndex = incrementIterator(iter, 0);
-  setIteratorSize(iter);
   GDALDatasetReaderWithOverviews reader(tiler);
   const TilerOptions &options = tiler.getOptions();
   WaterMaskReader waterMaskReader(
@@ -783,6 +910,55 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBu
     options.waterMaskVector, options.waterMaskField,
     options.waterMaskBurnValue);
 
+  if (taskCoordinates != NULL) {
+    CTBCompactTileSerializer *compactSerializer =
+      dynamic_cast<CTBCompactTileSerializer *>(&serializer);
+    std::vector<const TerrainTile *> tileBatch;
+    unsigned long long batchBundleKey = 0;
+    bool hasBatchBundle = false;
+
+    for (size_t i = 0; i < taskCoordinates->size(); ++i) {
+      const TileCoordinate *coordinate = &taskCoordinates->at(i);
+      if (metadata) metadata->add(tiler.grid(), coordinate);
+      if (!serializer.mustSerializeCoordinate(coordinate)) {
+        continue;
+      }
+
+      const unsigned long long currentBundleKey = bundleKey(*coordinate);
+      if (hasBatchBundle && currentBundleKey != batchBundleKey &&
+          !tileBatch.empty()) {
+        compactSerializer->serializeTerrainTiles(tileBatch);
+        for (size_t b = 0; b < tileBatch.size(); ++b)
+          delete tileBatch[b];
+        tileBatch.clear();
+      }
+      batchBundleKey = currentBundleKey;
+      hasBatchBundle = true;
+
+      TerrainTile *tile = tiler.createTile(tiler.dataset(), *coordinate, &reader);
+      if (waterMaskReader.enabled()) {
+        std::vector<unsigned char> mask =
+          waterMaskReader.read(tiler.grid(), *coordinate);
+        tile->setWaterMask(mask.data());
+      }
+      if (compactSerializer != NULL) {
+        tileBatch.push_back(tile);
+      } else {
+        serializer.serializeTile(tile);
+        delete tile;
+      }
+    }
+    if (compactSerializer != NULL && !tileBatch.empty()) {
+      compactSerializer->serializeTerrainTiles(tileBatch);
+      for (size_t b = 0; b < tileBatch.size(); ++b)
+        delete tileBatch[b];
+    }
+    return;
+  }
+
+  TerrainIterator iter(tiler, startZoom, endZoom);
+  int currentIndex = 0;
+  setIteratorSize(iter);
   while (!iter.exhausted()) {
     const TileCoordinate *coordinate = iter.GridIterator::operator*();
     if (metadata) metadata->add(tiler.grid(), coordinate);
@@ -799,14 +975,18 @@ buildTerrain(TerrainSerializer &serializer, const TerrainTiler &tiler, TerrainBu
       delete tile;
     }
 
-    currentIndex = incrementIterator(iter, currentIndex);
+    ++iter;
+    ++currentIndex;
     showProgress(currentIndex);
   }
 }
 
 /// Output mesh tiles represented by a tiler to a directory
 static void
-buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *command, TerrainMetadata *metadata, bool writeVertexNormals, int threadIndex, int threadCount) {
+buildMesh(MeshSerializer &serializer, const MeshTiler &tiler,
+          TerrainBuild *command, TerrainMetadata *metadata,
+          bool writeVertexNormals, int threadIndex, int threadCount,
+          const std::vector<TileCoordinate> *taskCoordinates) {
   i_zoom startZoom = (command->startZoom < 0) ? tiler.maxZoomLevel() : command->startZoom,
     endZoom = (command->endZoom < 0) ? 0 : command->endZoom;
 
@@ -832,9 +1012,6 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *comm
   return;
   #endif
 
-  MeshIterator iter(tiler, startZoom, endZoom);
-  int currentIndex = incrementIterator(iter, 0);
-  setIteratorSize(iter);
   GDALDatasetReaderWithOverviews reader(tiler);
   const TilerOptions &options = tiler.getOptions();
   WaterMaskReader waterMaskReader(
@@ -842,6 +1019,55 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *comm
     options.waterMaskVector, options.waterMaskField,
     options.waterMaskBurnValue);
 
+  if (taskCoordinates != NULL) {
+    CTBCompactTileSerializer *compactSerializer =
+      dynamic_cast<CTBCompactTileSerializer *>(&serializer);
+    std::vector<const MeshTile *> tileBatch;
+    unsigned long long batchBundleKey = 0;
+    bool hasBatchBundle = false;
+
+    for (size_t i = 0; i < taskCoordinates->size(); ++i) {
+      const TileCoordinate *coordinate = &taskCoordinates->at(i);
+      if (metadata) metadata->add(tiler.grid(), coordinate);
+      if (!serializer.mustSerializeCoordinate(coordinate)) {
+        continue;
+      }
+
+      const unsigned long long currentBundleKey = bundleKey(*coordinate);
+      if (hasBatchBundle && currentBundleKey != batchBundleKey &&
+          !tileBatch.empty()) {
+        compactSerializer->serializeMeshTiles(tileBatch, writeVertexNormals);
+        for (size_t b = 0; b < tileBatch.size(); ++b)
+          delete tileBatch[b];
+        tileBatch.clear();
+      }
+      batchBundleKey = currentBundleKey;
+      hasBatchBundle = true;
+
+      MeshTile *tile = tiler.createMesh(tiler.dataset(), *coordinate, &reader);
+      if (waterMaskReader.enabled()) {
+        std::vector<unsigned char> mask =
+          waterMaskReader.read(tiler.grid(), *coordinate);
+        tile->setWaterMask(mask.data());
+      }
+      if (compactSerializer != NULL) {
+        tileBatch.push_back(tile);
+      } else {
+        serializer.serializeTile(tile, writeVertexNormals);
+        delete tile;
+      }
+    }
+    if (compactSerializer != NULL && !tileBatch.empty()) {
+      compactSerializer->serializeMeshTiles(tileBatch, writeVertexNormals);
+      for (size_t b = 0; b < tileBatch.size(); ++b)
+        delete tileBatch[b];
+    }
+    return;
+  }
+
+  MeshIterator iter(tiler, startZoom, endZoom);
+  int currentIndex = 0;
+  setIteratorSize(iter);
   while (!iter.exhausted()) {
     const TileCoordinate *coordinate = iter.GridIterator::operator*();
     if (metadata) metadata->add(tiler.grid(), coordinate);
@@ -858,7 +1084,8 @@ buildMesh(MeshSerializer &serializer, const MeshTiler &tiler, TerrainBuild *comm
       delete tile;
     }
 
-    currentIndex = incrementIterator(iter, currentIndex);
+    ++iter;
+    ++currentIndex;
     showProgress(currentIndex);
   }
 }
@@ -892,7 +1119,8 @@ buildMetadata(const RasterTiler &tiler, TerrainBuild *command, TerrainMetadata *
 static int
 runTiler(const char *inputFilename, TerrainBuild *command, Grid *grid,
          TerrainMetadata *metadata, TileSerializers *serializers,
-         int threadIndex, int threadCount) {
+         int threadIndex, int threadCount,
+         const std::vector<TileCoordinate> *taskCoordinates) {
   GDALDataset  *poDataset = (GDALDataset *) GDALOpen(inputFilename, GA_ReadOnly);
   if (poDataset == NULL) {
     cerr << "Error: could not open GDAL dataset" << endl;
@@ -909,11 +1137,12 @@ runTiler(const char *inputFilename, TerrainBuild *command, Grid *grid,
     } else if (strcmp(command->outputFormat, "Terrain") == 0) {
       const TerrainTiler tiler(poDataset, *grid, command->tilerOptions);
       buildTerrain(*serializers->terrain, tiler, command, threadMetadata,
-                   threadIndex, threadCount);
+                   threadIndex, threadCount, taskCoordinates);
     } else if (strcmp(command->outputFormat, "Mesh") == 0) {
       const MeshTiler tiler(poDataset, *grid, command->tilerOptions, command->meshQualityFactor);
       buildMesh(*serializers->mesh, tiler, command, threadMetadata,
-                command->vertexNormals, threadIndex, threadCount);
+                command->vertexNormals, threadIndex, threadCount,
+                taskCoordinates);
     } else {                    // it's a GDAL format
       const RasterTiler tiler(poDataset, *grid, command->tilerOptions);
       buildGDAL(*serializers->gdal, tiler, command, threadMetadata);
@@ -1092,31 +1321,39 @@ main(int argc, char *argv[]) {
     (command.metadata || compactStorage) ? new TerrainMetadata() : NULL;
 
   TileSerializers serializers;
-  CTBFileTileSerializer *fileSerializer = NULL;
-  CTBCompactTileSerializer *compactSerializer = NULL;
+  std::unique_ptr<CTBFileTileSerializer> fileSerializer;
+  std::unique_ptr<CTBCompactTileSerializer> compactSerializer;
   if (compactStorage) {
-    compactSerializer =
-      new CTBCompactTileSerializer(command.outputDir, command.resume);
-    serializers.terrain = compactSerializer;
-    serializers.mesh = compactSerializer;
+    const bool useBundleLocks = threadCount <= 1;
+    compactSerializer.reset(
+      new CTBCompactTileSerializer(command.outputDir, command.resume,
+                                   useBundleLocks));
+    serializers.terrain = compactSerializer.get();
+    serializers.mesh = compactSerializer.get();
   } else {
-    fileSerializer =
+    fileSerializer.reset(
       new CTBFileTileSerializer(string(command.outputDir) + osDirSep,
-                                command.resume);
-    serializers.gdal = fileSerializer;
-    serializers.terrain = fileSerializer;
-    serializers.mesh = fileSerializer;
+                                command.resume));
+    serializers.gdal = fileSerializer.get();
+    serializers.terrain = fileSerializer.get();
+    serializers.mesh = fileSerializer.get();
   }
   if (serializers.gdal) serializers.gdal->startSerialization();
   else serializers.terrain->startSerialization();
 
+  std::vector<std::vector<TileCoordinate> > compactTasks =
+    planCompactTileTasks(command.getInputFilename(), &command, &grid, threadCount);
+
   // Instantiate the threads using futures from a packaged_task
   for (int i = 0; i < threadCount ; ++i) {
     packaged_task<int(const char *, TerrainBuild *, Grid *, TerrainMetadata *,
-                      TileSerializers *, int, int)> task(runTiler); // wrap the function
+                      TileSerializers *, int, int,
+                      const std::vector<TileCoordinate> *)> task(runTiler); // wrap the function
     tasks.push_back(task.get_future()); // get a future
+    const std::vector<TileCoordinate> *taskCoordinates =
+      compactTasks.empty() ? NULL : &compactTasks[i];
     thread(move(task), command.getInputFilename(), &command, &grid, metadata,
-           &serializers, i, threadCount).detach(); // launch on a thread
+           &serializers, i, threadCount, taskCoordinates).detach(); // launch on a thread
   }
 
   // Synchronise the completion of the threads
@@ -1133,8 +1370,6 @@ main(int argc, char *argv[]) {
       if (serializers.gdal) serializers.gdal->endSerialization();
       else serializers.terrain->endSerialization();
       delete metadata;
-      delete fileSerializer;
-      delete compactSerializer;
       return retval;
     }
   }
@@ -1186,14 +1421,12 @@ main(int argc, char *argv[]) {
         missingTileName = createEmptyRootElevationFile(missingTileName, grid, missingTileCoord);
         const int rootResult =
           runTiler(missingTileName.c_str(), &command, &grid, NULL, &serializers,
-                   0, 1);
+                   0, 1, NULL);
         VSIUnlink(missingTileName.c_str());
         if (rootResult) {
           if (serializers.gdal) serializers.gdal->endSerialization();
           else serializers.terrain->endSerialization();
           delete metadata;
-          delete fileSerializer;
-          delete compactSerializer;
           return rootResult;
         }
       }
@@ -1226,7 +1459,5 @@ main(int argc, char *argv[]) {
     delete metadata;
   }
 
-  delete fileSerializer;
-  delete compactSerializer;
   return 0;
 }

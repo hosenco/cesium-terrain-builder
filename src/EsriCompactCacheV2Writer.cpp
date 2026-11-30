@@ -17,14 +17,17 @@ namespace {
   static const unsigned int kIndexSize = kTileCount * 8;
   static const unsigned long long kDataOffset = kHeaderSize + kIndexSize;
   static std::mutex gBundleMapMutex;
-  static std::map<std::string, std::shared_ptr<std::mutex> > gBundleMutexes;
+  static std::map<std::string, std::weak_ptr<std::mutex> > gBundleMutexes;
 
   static std::shared_ptr<std::mutex> mutexForBundle(const std::string &path) {
     std::lock_guard<std::mutex> lock(gBundleMapMutex);
-    std::map<std::string, std::shared_ptr<std::mutex> >::iterator found =
+    std::map<std::string, std::weak_ptr<std::mutex> >::iterator found =
       gBundleMutexes.find(path);
-    if (found != gBundleMutexes.end())
-      return found->second;
+    if (found != gBundleMutexes.end()) {
+      std::shared_ptr<std::mutex> existing = found->second.lock();
+      if (existing)
+        return existing;
+    }
     std::shared_ptr<std::mutex> mutex(new std::mutex());
     gBundleMutexes[path] = mutex;
     return mutex;
@@ -117,12 +120,16 @@ namespace {
 }
 
 ctb::EsriCompactCacheV2Writer::EsriCompactCacheV2Writer(
-  const std::string &outputDir): moutputDir(outputDir) {}
+  const std::string &outputDir, bool useBundleLocks):
+  moutputDir(outputDir), museBundleLocks(useBundleLocks) {}
 
 bool ctb::EsriCompactCacheV2Writer::hasTile(
   i_zoom zoom, i_tile x, i_tile y) const {
   const std::string path = bundlePath(moutputDir, zoom, x, y);
-  std::lock_guard<std::mutex> lock(*mutexForBundle(path));
+  std::shared_ptr<std::mutex> bundleMutex =
+    museBundleLocks ? mutexForBundle(path) : std::shared_ptr<std::mutex>();
+  std::unique_ptr<std::lock_guard<std::mutex> > lock(
+    bundleMutex ? new std::lock_guard<std::mutex>(*bundleMutex) : NULL);
   VSILFILE *file = VSIFOpenL(path.c_str(), "rb");
   if (file == NULL)
     return false;
@@ -141,7 +148,10 @@ bool ctb::EsriCompactCacheV2Writer::hasTile(
 std::vector<unsigned char> ctb::EsriCompactCacheV2Writer::readTile(
   i_zoom zoom, i_tile x, i_tile y) const {
   const std::string path = bundlePath(moutputDir, zoom, x, y);
-  std::lock_guard<std::mutex> lock(*mutexForBundle(path));
+  std::shared_ptr<std::mutex> bundleMutex =
+    museBundleLocks ? mutexForBundle(path) : std::shared_ptr<std::mutex>();
+  std::unique_ptr<std::lock_guard<std::mutex> > lock(
+    bundleMutex ? new std::lock_guard<std::mutex>(*bundleMutex) : NULL);
   VSILFILE *file = VSIFOpenL(path.c_str(), "rb");
   if (file == NULL)
     return std::vector<unsigned char>();
@@ -171,70 +181,103 @@ std::vector<unsigned char> ctb::EsriCompactCacheV2Writer::readTile(
 bool ctb::EsriCompactCacheV2Writer::writeTile(
   i_zoom zoom, i_tile x, i_tile y,
   const std::vector<unsigned char> &payload) {
-  if (payload.empty())
-    throw ctb::CTBException("Cannot store an empty Compact Cache tile");
-  if (payload.size() > 0xffffff)
-    throw ctb::CTBException("Compact Cache tile exceeds the 24-bit size limit");
+  std::vector<TileWrite> tiles;
+  tiles.push_back(TileWrite(zoom, x, y, payload));
+  return writeTiles(tiles);
+}
 
-  const std::string path = bundlePath(moutputDir, zoom, x, y);
-  std::lock_guard<std::mutex> lock(*mutexForBundle(path));
-  const std::string directory = indexDirectory(path);
-  if (VSIMkdirRecursive(directory.c_str(), 0755) != 0) {
-    VSIStatBufL stat;
-    if (VSIStatExL(directory.c_str(), &stat, VSI_STAT_EXISTS_FLAG) != 0 ||
-        !VSI_ISDIR(stat.st_mode))
-      throw ctb::CTBException("Could not create Compact Cache directory");
-  }
-
-  VSIStatBufL stat;
-  const bool exists = VSIStatExL(path.c_str(), &stat, VSI_STAT_EXISTS_FLAG) == 0;
-  VSILFILE *file = VSIFOpenL(path.c_str(), exists ? "r+b" : "w+b");
-  if (file == NULL)
-    throw ctb::CTBException("Could not open Compact Cache bundle");
-
-  try {
-    unsigned long long end;
-    if (!exists) {
-      initializeBundle(file);
-      end = kDataOffset;
-    } else {
-      if (VSIFSeekL(file, 0, SEEK_END) != 0)
-        throw ctb::CTBException("Could not seek Compact Cache bundle");
-      end = VSIFTellL(file);
-    }
-    if (end >= (1ULL << 40) - 1)
-      throw ctb::CTBException("Compact Cache bundle exceeds the 40-bit offset limit");
-
-    seek(file, end);
-    writeLE32(file, static_cast<unsigned int>(payload.size()));
-    const unsigned long long payloadOffset = VSIFTellL(file);
-    writeBytes(file, payload.data(), payload.size());
-    const unsigned long long newEnd = payloadOffset + payload.size();
-
-    seek(file, indexOffset(x, y));
-    writeLE64(file, payloadOffset |
-      (static_cast<unsigned long long>(payload.size()) << 40));
-
-    seek(file, 8);
-    unsigned char oldMaxBytes[4];
-    if (VSIFReadL(oldMaxBytes, 1, sizeof(oldMaxBytes), file) != sizeof(oldMaxBytes))
-      throw ctb::CTBException("Could not read Compact Cache header");
-    const unsigned int oldMax = oldMaxBytes[0] |
-      (static_cast<unsigned int>(oldMaxBytes[1]) << 8) |
-      (static_cast<unsigned int>(oldMaxBytes[2]) << 16) |
-      (static_cast<unsigned int>(oldMaxBytes[3]) << 24);
-    if (payload.size() > oldMax) {
-      seek(file, 8);
-      writeLE32(file, static_cast<unsigned int>(payload.size()));
-    }
-    seek(file, 24);
-    writeLE64(file, newEnd);
-
-    if (VSIFCloseL(file) != 0)
-      throw ctb::CTBException("Could not close Compact Cache bundle");
+bool ctb::EsriCompactCacheV2Writer::writeTiles(
+  const std::vector<TileWrite> &tiles) {
+  if (tiles.empty())
     return true;
-  } catch (...) {
-    VSIFCloseL(file);
-    throw;
+
+  std::map<std::string, std::vector<TileWrite> > bundles;
+  for (size_t i = 0; i < tiles.size(); ++i) {
+    const TileWrite &tile = tiles[i];
+    if (tile.payload.empty())
+      throw ctb::CTBException("Cannot store an empty Compact Cache tile");
+    if (tile.payload.size() > 0xffffff)
+      throw ctb::CTBException("Compact Cache tile exceeds the 24-bit size limit");
+    bundles[bundlePath(moutputDir, tile.zoom, tile.x, tile.y)].push_back(tile);
   }
+
+  for (std::map<std::string, std::vector<TileWrite> >::const_iterator bundle =
+         bundles.begin(); bundle != bundles.end(); ++bundle) {
+    const std::string &path = bundle->first;
+    const std::vector<TileWrite> &bundleTiles = bundle->second;
+
+    std::shared_ptr<std::mutex> bundleMutex =
+      museBundleLocks ? mutexForBundle(path) : std::shared_ptr<std::mutex>();
+    std::unique_ptr<std::lock_guard<std::mutex> > lock(
+      bundleMutex ? new std::lock_guard<std::mutex>(*bundleMutex) : NULL);
+    const std::string directory = indexDirectory(path);
+    if (VSIMkdirRecursive(directory.c_str(), 0755) != 0) {
+      VSIStatBufL stat;
+      if (VSIStatExL(directory.c_str(), &stat, VSI_STAT_EXISTS_FLAG) != 0 ||
+          !VSI_ISDIR(stat.st_mode))
+        throw ctb::CTBException("Could not create Compact Cache directory");
+    }
+
+    VSIStatBufL stat;
+    const bool exists = VSIStatExL(path.c_str(), &stat, VSI_STAT_EXISTS_FLAG) == 0;
+    VSILFILE *file = VSIFOpenL(path.c_str(), exists ? "r+b" : "w+b");
+    if (file == NULL)
+      throw ctb::CTBException("Could not open Compact Cache bundle");
+
+    try {
+      unsigned long long end;
+      unsigned int oldMax = 0;
+      if (!exists) {
+        initializeBundle(file);
+        end = kDataOffset;
+      } else {
+        if (VSIFSeekL(file, 0, SEEK_END) != 0)
+          throw ctb::CTBException("Could not seek Compact Cache bundle");
+        end = VSIFTellL(file);
+        seek(file, 8);
+        unsigned char oldMaxBytes[4];
+        if (VSIFReadL(oldMaxBytes, 1, sizeof(oldMaxBytes), file) != sizeof(oldMaxBytes))
+          throw ctb::CTBException("Could not read Compact Cache header");
+        oldMax = oldMaxBytes[0] |
+          (static_cast<unsigned int>(oldMaxBytes[1]) << 8) |
+          (static_cast<unsigned int>(oldMaxBytes[2]) << 16) |
+          (static_cast<unsigned int>(oldMaxBytes[3]) << 24);
+      }
+      if (end >= (1ULL << 40) - 1)
+        throw ctb::CTBException("Compact Cache bundle exceeds the 40-bit offset limit");
+
+      unsigned int newMax = oldMax;
+      seek(file, end);
+      for (size_t i = 0; i < bundleTiles.size(); ++i) {
+        const TileWrite &tile = bundleTiles[i];
+        if (tile.payload.size() > newMax)
+          newMax = static_cast<unsigned int>(tile.payload.size());
+        if (VSIFTellL(file) >= (1ULL << 40) - 1)
+          throw ctb::CTBException("Compact Cache bundle exceeds the 40-bit offset limit");
+
+        writeLE32(file, static_cast<unsigned int>(tile.payload.size()));
+        const unsigned long long payloadOffset = VSIFTellL(file);
+        writeBytes(file, tile.payload.data(), tile.payload.size());
+        const unsigned long long newEnd = payloadOffset + tile.payload.size();
+
+        seek(file, indexOffset(tile.x, tile.y));
+        writeLE64(file, payloadOffset |
+          (static_cast<unsigned long long>(tile.payload.size()) << 40));
+        seek(file, newEnd);
+        end = newEnd;
+      }
+
+      seek(file, 8);
+      writeLE32(file, newMax);
+      seek(file, 24);
+      writeLE64(file, end);
+
+      if (VSIFCloseL(file) != 0)
+        throw ctb::CTBException("Could not close Compact Cache bundle");
+    } catch (...) {
+      VSIFCloseL(file);
+      throw;
+    }
+  }
+  return true;
 }

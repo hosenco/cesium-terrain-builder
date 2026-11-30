@@ -110,7 +110,12 @@ static inline CRSVertex ocp_fromPoints(const std::vector<CRSVertex> &points, con
 
 // PACKAGE IO
 const double SHORT_MAX = 32767.0;
-const int BYTESPLIT = 65636;
+const int BYTESPLIT = 65536;
+
+bool
+MeshTile::usesUint32Indices(int vertexCount) {
+  return vertexCount > BYTESPLIT;
+}
 
 static inline int quantizeIndices(const double &origin, const double &factor, const double &value) {
   return int(std::round((value - origin) * factor));
@@ -298,7 +303,7 @@ MeshTile::writeFile(CTBOutputStream &ostream, bool writeVertexNormals) const {
   // # Write mesh indices:
   int triangleCount = mMesh.indices.size() / 3;
   ostream.write(&triangleCount, sizeof(int));
-  if (vertexCount > BYTESPLIT) {
+  if (usesUint32Indices(vertexCount)) {
     uint32_t highest = 0;
     uint32_t code;
 
@@ -337,8 +342,14 @@ MeshTile::writeFile(CTBOutputStream &ostream, bool writeVertexNormals) const {
   if (!mWaterMask.empty()) {
     unsigned char extensionId = 2;
     ostream.write(&extensionId, sizeof(unsigned char));
-    int extensionLength = static_cast<int>(mWaterMask.size());
-    ostream.write(&extensionLength, sizeof(int));
+    const unsigned int extensionLength = static_cast<unsigned int>(mWaterMask.size());
+    const unsigned char lengthLE[4] = {
+      static_cast<unsigned char>(extensionLength),
+      static_cast<unsigned char>(extensionLength >> 8),
+      static_cast<unsigned char>(extensionLength >> 16),
+      static_cast<unsigned char>(extensionLength >> 24)
+    };
+    ostream.write(lengthLE, sizeof(lengthLE));
     ostream.write(mWaterMask.data(), static_cast<uint32_t>(mWaterMask.size()));
   }
 
@@ -346,8 +357,14 @@ MeshTile::writeFile(CTBOutputStream &ostream, bool writeVertexNormals) const {
   if (writeVertexNormals && triangleCount > 0) {
     unsigned char extensionId = 1;
     ostream.write(&extensionId, sizeof(unsigned char));
-    int extensionLength = 2 * vertexCount;
-    ostream.write(&extensionLength, sizeof(int));
+    const unsigned int normalsLength = static_cast<unsigned int>(2 * vertexCount);
+    const unsigned char normalsLengthLE[4] = {
+      static_cast<unsigned char>(normalsLength),
+      static_cast<unsigned char>(normalsLength >> 8),
+      static_cast<unsigned char>(normalsLength >> 16),
+      static_cast<unsigned char>(normalsLength >> 24)
+    };
+    ostream.write(normalsLengthLE, sizeof(normalsLengthLE));
 
     std::vector<CRSVertex> normalsPerVertex(vertexCount);
     std::vector<CRSVertex> normalsPerFace(triangleCount);
@@ -359,7 +376,9 @@ MeshTile::writeFile(CTBOutputStream &ostream, bool writeVertexNormals) const {
       const CRSVertex &v2 = cartesianVertices[ mMesh.indices[i+2] ];
 
       CRSVertex normal = (v1 - v0).cross(v2 - v0);
-      double area = triangleArea(v0, v1);
+      CRSVertex edge1 = v1 - v0;
+      CRSVertex edge2 = v2 - v0;
+      double area = 0.5 * edge1.cross(edge2).magnitude();
       normalsPerFace[j] = normal;
       areasPerFace[j] = area;
     }

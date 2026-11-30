@@ -1,10 +1,18 @@
 #include <cstdlib>
 #include <iostream>
+#include <type_traits>
 #include <vector>
 
 #include "TerrainTile.hpp"
 #include "MeshTile.hpp"
 #include "CTBOutputStream.hpp"
+#include "WaterMaskReader.hpp"
+
+// Cycle 1: WaterMaskReader must not be copyable (double-GDALClose prevention)
+static_assert(!std::is_copy_constructible<ctb::WaterMaskReader>::value,
+              "WaterMaskReader holds raw GDAL pointers and must not be copy-constructible");
+static_assert(!std::is_copy_assignable<ctb::WaterMaskReader>::value,
+              "WaterMaskReader holds raw GDAL pointers and must not be copy-assignable");
 
 class VectorOutputStream : public ctb::CTBOutputStream {
 public:
@@ -24,6 +32,11 @@ static void require(bool condition, const char *message) {
 }
 
 int main() {
+  require(!ctb::MeshTile::usesUint32Indices(65536),
+          "65536 mesh vertices must use 16-bit indices");
+  require(ctb::MeshTile::usesUint32Indices(65537),
+          "65537 mesh vertices must use 32-bit indices");
+
   std::vector<unsigned char> mixed(256 * 256, 0);
   mixed[0] = 255;
 
@@ -66,5 +79,27 @@ int main() {
     }
   }
   require(foundExtension, "Mesh output should frame mixed water mask as extension ID 2");
+
+  // Cycle 2: extension length must be encoded as 4 little-endian bytes.
+  // Find extension ID=2 for a 1-byte (all-land) mask and verify byte order.
+  ctb::MeshTile singleByte(ctb::TileCoordinate(0, 0, 0));
+  std::vector<unsigned char> allLandMask(256 * 256, 0);
+  singleByte.setWaterMask(allLandMask.data());
+  singleByte.getMesh().vertices.push_back(ctb::CRSVertex(-180.0, -90.0, 10.0));
+  singleByte.getMesh().vertices.push_back(ctb::CRSVertex(180.0, 90.0, 10.0));
+  VectorOutputStream leStream;
+  singleByte.writeFile(leStream);
+  bool foundLeExtension = false;
+  for (size_t i = 0; i + 5 < leStream.data.size(); ++i) {
+    if (leStream.data[i] == 2 &&
+        leStream.data[i + 1] == 0x01 && leStream.data[i + 2] == 0x00 &&
+        leStream.data[i + 3] == 0x00 && leStream.data[i + 4] == 0x00) {
+      foundLeExtension = true;
+      break;
+    }
+  }
+  require(foundLeExtension,
+          "Water mask extension length must be little-endian (LSB first)");
+
   return 0;
 }

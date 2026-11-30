@@ -15,6 +15,8 @@ public:
                   const std::string &vectorPath, const std::string &field,
                   int burnValue);
   ~WaterMaskReader();
+  WaterMaskReader(const WaterMaskReader&) = delete;
+  WaterMaskReader& operator=(const WaterMaskReader&) = delete;
 
   bool enabled() const;
   std::vector<unsigned char> read(const Grid &grid, const TileCoordinate &coord) const;
