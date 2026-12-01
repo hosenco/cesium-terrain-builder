@@ -9,6 +9,7 @@
 #include "CTBOutputStream.hpp"
 #include "EsriCompactCacheV2Writer.hpp"
 #include "TerrainTile.hpp"
+#include "GridIterator.hpp"
 #include "zlib.h"
 
 static void require(bool condition, const char *message) {
@@ -48,6 +49,20 @@ static std::vector<unsigned char> inflatePayload(
 int main(int argc, char **argv) {
   require(argc == 2, "Expected a temporary output directory");
   VSIRmdirRecursive(argv[1]);
+
+  ctb::Grid geodetic(
+    65,
+    ctb::CRSBounds(-180, -90, 180, 90),
+    OGRSpatialReference(),
+    2);
+  ctb::TileBounds z10Bounds = geodetic.getTileExtent(10);
+  require(z10Bounds.getMinX() == 0 && z10Bounds.getMinY() == 0,
+          "z10 lower-right boundary must start at tile 0");
+  require(z10Bounds.getMaxX() == 2047 && z10Bounds.getMaxY() == 1023,
+          "z10 upper boundary must exclude the extra tile at x=2048/y=1024");
+  ctb::GridIterator z10Iterator(geodetic, 10, 10);
+  require(z10Iterator.getSize() == 2048 * 1024,
+          "z10 iterator must contain exactly 2048x1024 tiles");
 
   ctb::CTBFileTileSerializer fileSerializer(argv[1], false);
   for (int y = 0; y < 512; ++y) {

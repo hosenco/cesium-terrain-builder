@@ -152,6 +152,28 @@ public:
     const PixelPoint pixel = crsToPixels(coord, zoom);
     TilePoint tile = pixelsToTile(pixel);
 
+    if (coord.x >= mExtent.getMaxX()) {
+      const i_tile tileCountX =
+        static_cast<i_tile>(mExtent.getWidth() /
+                            (resolution(zoom) * mTileSize));
+      tile.x = tileCountX > 0
+        ? static_cast<i_tile>(tileCountX - 1)
+        : static_cast<i_tile>(0);
+    }
+    if (coord.y >= mExtent.getMaxY()) {
+      const i_tile tileCountY =
+        static_cast<i_tile>(mExtent.getHeight() /
+                            (resolution(zoom) * mTileSize));
+      tile.y = tileCountY > 0
+        ? static_cast<i_tile>(tileCountY - 1)
+        : static_cast<i_tile>(0);
+    }
+
+    if (coord.x <= mExtent.getMinX())
+      tile.x = 0;
+    if (coord.y <= mExtent.getMinY())
+      tile.y = 0;
+
     return TileCoordinate(zoom, tile);
   }
 
