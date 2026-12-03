@@ -627,10 +627,17 @@ public:
         levels[i].add(otherMetadata.levels[i]);
       }
 
-      bounds.setMinX(std::min(bounds.getMinX(), otherBounds.getMinX()));
-      bounds.setMinY(std::min(bounds.getMinY(), otherBounds.getMinY()));
-      bounds.setMaxX(std::max(bounds.getMaxX(), otherBounds.getMaxX()));
-      bounds.setMaxY(std::max(bounds.getMaxY(), otherBounds.getMaxY()));
+      // Merging against an uninitialized (all-zero) bounds would pin the
+      // lower-left corner at (0,0) -- guard like add(Grid, Coordinate) above.
+      if (bounds.getMaxX() == bounds.getMinX()) {
+        bounds = otherBounds;
+      }
+      else {
+        bounds.setMinX(std::min(bounds.getMinX(), otherBounds.getMinX()));
+        bounds.setMinY(std::min(bounds.getMinY(), otherBounds.getMinY()));
+        bounds.setMaxX(std::max(bounds.getMaxX(), otherBounds.getMaxX()));
+        bounds.setMaxY(std::max(bounds.getMaxY(), otherBounds.getMaxY()));
+      }
     }
   }
 
